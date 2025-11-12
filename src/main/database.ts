@@ -57,11 +57,32 @@ async function createTableIfNotExists(): Promise<void> {
 export async function storeMappings(mappings: { old: string; new: string }[]): Promise<void> {
   if (!pool) throw new Error('数据库连接未初始化');
 
-  const stmt = 'INSERT IGNORE INTO bx_migration_relationship (new_openid, old_openid) VALUES (?, ?)';
-  
   for (const { old, new: newId } of mappings) {
     try {
-      await pool.execute(stmt, [newId, old]);
+      // 场景1: 检查是否存在从A迁移到B(old)的记录
+      // 即查询表中是否有 new_openid = old 的记录
+      const [existingRows]: any = await pool.execute(
+        'SELECT old_openid FROM bx_migration_relationship WHERE new_openid = ?',
+        [old]
+      );
+
+      if (existingRows && existingRows.length > 0) {
+        // 场景1: 之前从A迁移到B，现在从B迁移到C
+        // 更新记录，将 new_openid 从 B 改为 C
+        const originalOldOpenId = existingRows[0].old_openid;
+        await pool.execute(
+          'UPDATE bx_migration_relationship SET new_openid = ? WHERE new_openid = ?',
+          [newId, old]
+        );
+        logger.info(`更新迁移记录: ${originalOldOpenId} -> ${old} -> ${newId}`);
+      } else {
+        // 场景2: 新用户，直接插入迁移关系
+        await pool.execute(
+          'INSERT IGNORE INTO bx_migration_relationship (new_openid, old_openid) VALUES (?, ?)',
+          [newId, old]
+        );
+        logger.info(`新增迁移记录: ${old} -> ${newId}`);
+      }
     } catch (error: any) {
       logger.error(`存储映射失败 ${old} -> ${newId}:`, error.message);
     }
