@@ -1,0 +1,82 @@
+import mysql from 'mysql2/promise';
+import { logger } from './logger';
+
+let pool: mysql.Pool | null = null;
+
+export interface DatabaseConfig {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  database: string;
+}
+
+export async function initDatabase(config: DatabaseConfig): Promise<{ success: boolean; error?: string }> {
+  try {
+    // 创建连接池
+    pool = mysql.createPool({
+      host: config.host,
+      port: config.port,
+      user: config.user,
+      password: config.password,
+      database: config.database,
+      waitForConnections: true,
+      connectionLimit: 10,
+      queueLimit: 0
+    });
+
+    // 测试连接
+    await pool.query('SELECT 1');
+    logger.info('数据库连接成功');
+
+    // 创建表
+    await createTableIfNotExists();
+    logger.info('数据库表创建完成');
+
+    return { success: true };
+  } catch (error: any) {
+    logger.error('数据库连接失败:', error);
+    return { success: false, error: error.message };
+  }
+}
+
+async function createTableIfNotExists(): Promise<void> {
+  if (!pool) throw new Error('数据库连接未初始化');
+
+  const sql = `CREATE TABLE IF NOT EXISTS bx_migration_relationship (
+    new_openid varchar(64) NOT NULL,
+    old_openid varchar(64) NOT NULL,
+    create_time timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (new_openid),
+    KEY index_old_openid (old_openid)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;`;
+
+  await pool.execute(sql);
+}
+
+export async function storeMappings(mappings: { old: string; new: string }[]): Promise<void> {
+  if (!pool) throw new Error('数据库连接未初始化');
+
+  const stmt = 'INSERT IGNORE INTO bx_migration_relationship (new_openid, old_openid) VALUES (?, ?)';
+  
+  for (const { old, new: newId } of mappings) {
+    try {
+      await pool.execute(stmt, [newId, old]);
+    } catch (error: any) {
+      logger.error(`存储映射失败 ${old} -> ${newId}:`, error.message);
+    }
+  }
+}
+
+export async function closeDatabase(): Promise<void> {
+  if (pool) {
+    await pool.end();
+    pool = null;
+    logger.info('数据库连接已关闭');
+  }
+}
+
+export function getPool(): mysql.Pool | null {
+  return pool;
+}
+
