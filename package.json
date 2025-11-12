@@ -2,7 +2,7 @@
   "name": "wechat-migration-tool",
   "version": "1.0.0",
   "description": "微信公众号用户迁移工具",
-  "main": "dist/main.js",
+  "main": "dist/main/main.js",
   "scripts": {
     "dev": "concurrently \"npm run dev:vite\" \"npm run dev:electron\"",
     "dev:vite": "vite",

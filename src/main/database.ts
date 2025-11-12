@@ -80,3 +80,52 @@ export function getPool(): mysql.Pool | null {
   return pool;
 }
 
+// 查询已迁移的用户数量
+export async function getMigratedCount(): Promise<number> {
+  if (!pool) throw new Error('数据库连接未初始化');
+  
+  const [rows]: any = await pool.query('SELECT COUNT(*) as count FROM bx_migration_relationship');
+  return rows[0]?.count || 0;
+}
+
+// 检查指定的旧openid是否已迁移
+export async function checkMigratedOpenIds(oldOpenIds: string[]): Promise<Set<string>> {
+  if (!pool) throw new Error('数据库连接未初始化');
+  if (oldOpenIds.length === 0) return new Set();
+  
+  // 分批查询，避免SQL语句过长
+  const batchSize = 1000;
+  const migratedSet = new Set<string>();
+  
+  for (let i = 0; i < oldOpenIds.length; i += batchSize) {
+    const batch = oldOpenIds.slice(i, i + batchSize);
+    const placeholders = batch.map(() => '?').join(',');
+    const sql = `SELECT old_openid FROM bx_migration_relationship WHERE old_openid IN (${placeholders})`;
+    
+    const [rows]: any = await pool.query(sql, batch);
+    rows.forEach((row: any) => migratedSet.add(row.old_openid));
+  }
+  
+  return migratedSet;
+}
+
+// 获取迁移统计信息
+export async function getMigrationStats(): Promise<{
+  total: number;
+  latestMigrationTime: string | null;
+}> {
+  if (!pool) throw new Error('数据库连接未初始化');
+  
+  const [rows]: any = await pool.query(`
+    SELECT 
+      COUNT(*) as total,
+      MAX(create_time) as latest_migration_time
+    FROM bx_migration_relationship
+  `);
+  
+  return {
+    total: rows[0]?.total || 0,
+    latestMigrationTime: rows[0]?.latest_migration_time || null
+  };
+}
+

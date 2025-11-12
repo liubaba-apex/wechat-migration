@@ -10,7 +10,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   validateToken: (appId: string, secret: string) => ipcRenderer.invoke('validate-token', appId, secret),
   
   // 迁移相关
-  startMigration: () => ipcRenderer.invoke('start-migration'),
+  preCheckMigration: () => ipcRenderer.invoke('pre-check-migration'),
+  startMigration: (options?: { skipMigrated?: boolean }) => ipcRenderer.invoke('start-migration', options),
   
   // 进度监听
   onProgress: (callback: (data: any) => void) => {
@@ -31,7 +32,8 @@ export interface ElectronAPI {
   configDatabase: (config: any) => Promise<any>;
   configWechat: (config: any) => Promise<any>;
   validateToken: (appId: string, secret: string) => Promise<boolean>;
-  startMigration: () => Promise<any>;
+  preCheckMigration: () => Promise<any>;
+  startMigration: (options?: { skipMigrated?: boolean }) => Promise<any>;
   onProgress: (callback: (data: any) => void) => void;
   onLog: (callback: (data: any) => void) => void;
   exportCsv: () => Promise<any>;

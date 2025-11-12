@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain, dialog } from 'electron';
 import path from 'path';
-import { initDatabase, storeMappings, closeDatabase } from './database';
+import { initDatabase, storeMappings, closeDatabase, getMigrationStats, checkMigratedOpenIds } from './database';
 import { getAccessToken, fetchAllUsers, convertOpenIds, validateAccessToken } from './wechat-api';
 import { logger } from './logger';
 import CryptoJS from 'crypto-js';
@@ -127,14 +127,84 @@ ipcMain.handle('validate-token', async (_event, appId: string, secret: string) =
   }
 });
 
-// 开始迁移
-ipcMain.handle('start-migration', async (_event) => {
+// 预检查迁移情况
+ipcMain.handle('pre-check-migration', async (_event) => {
   try {
     if (!wechatConfig) {
       throw new Error('请先配置微信账号');
     }
 
-    logger.info('开始迁移流程');
+    logger.info('开始预检查迁移情况');
+    sendLog('info', '开始预检查迁移情况...');
+
+    // 1. 获取数据库中已迁移的统计
+    const dbStats = await getMigrationStats();
+    sendLog('info', `数据库中已有 ${dbStats.total} 条迁移记录`);
+
+    // 2. 获取源账号的access_token
+    const oldSecret = CryptoJS.AES.decrypt(wechatConfig.oldAppSecret, ENCRYPTION_KEY).toString(CryptoJS.enc.Utf8);
+    const oldToken = await getAccessToken(wechatConfig.oldAppId, oldSecret);
+
+    // 3. 获取所有用户openid
+    sendLog('info', '正在获取源账号用户列表...');
+    const oldOpenIds = await fetchAllUsers(oldToken, (current, total) => {
+      sendProgress('checking', current, total, '获取用户列表中');
+    });
+
+    if (oldOpenIds.length === 0) {
+      sendLog('warning', '源账号没有关注用户');
+      return {
+        success: true,
+        totalUsers: 0,
+        migratedUsers: dbStats.total,
+        pendingUsers: 0,
+        estimatedTime: 0,
+        latestMigrationTime: dbStats.latestMigrationTime
+      };
+    }
+
+    sendLog('success', `源账号共有 ${oldOpenIds.length} 个用户`);
+
+    // 4. 检查哪些用户已经迁移
+    sendLog('info', '正在检查已迁移用户...');
+    const migratedSet = await checkMigratedOpenIds(oldOpenIds);
+    const pendingUsers = oldOpenIds.length - migratedSet.size;
+
+    // 5. 计算预估时间（每批100个，每批延迟0.5秒）
+    const batches = Math.ceil(pendingUsers / 100);
+    const estimatedSeconds = batches * 0.5 + oldOpenIds.length * 0.001; // API调用时间 + 存储时间
+
+    sendLog('success', '预检查完成！');
+    sendLog('info', `总用户数: ${oldOpenIds.length}`);
+    sendLog('info', `已迁移: ${migratedSet.size}`);
+    sendLog('info', `待迁移: ${pendingUsers}`);
+    sendLog('info', `预计耗时: ${Math.ceil(estimatedSeconds / 60)} 分钟`);
+
+    return {
+      success: true,
+      totalUsers: oldOpenIds.length,
+      migratedUsers: migratedSet.size,
+      pendingUsers: pendingUsers,
+      estimatedTime: Math.ceil(estimatedSeconds),
+      latestMigrationTime: dbStats.latestMigrationTime,
+      migratedOpenIds: Array.from(migratedSet)
+    };
+  } catch (error: any) {
+    logger.error('预检查失败:', error);
+    sendLog('error', `预检查失败: ${error.message}`);
+    return { success: false, error: error.message };
+  }
+});
+
+// 开始迁移（支持增量迁移）
+ipcMain.handle('start-migration', async (_event, options?: { skipMigrated?: boolean }) => {
+  try {
+    if (!wechatConfig) {
+      throw new Error('请先配置微信账号');
+    }
+
+    const skipMigrated = options?.skipMigrated !== false; // 默认跳过已迁移的
+    logger.info(`开始迁移流程 (增量模式: ${skipMigrated})`);
     sendLog('info', '开始获取源账号用户列表...');
 
     // 解密secret
@@ -156,6 +226,34 @@ ipcMain.handle('start-migration', async (_event) => {
 
     sendLog('success', `成功获取 ${oldOpenIds.length} 个用户`);
 
+    // 步骤1.5: 过滤已迁移的用户（如果启用增量模式）
+    let openIdsToMigrate = oldOpenIds;
+    let skippedCount = 0;
+    
+    if (skipMigrated) {
+      sendLog('info', '检查已迁移用户...');
+      const migratedSet = await checkMigratedOpenIds(oldOpenIds);
+      openIdsToMigrate = oldOpenIds.filter(id => !migratedSet.has(id));
+      skippedCount = migratedSet.size;
+      
+      if (skippedCount > 0) {
+        sendLog('info', `已跳过 ${skippedCount} 个已迁移用户`);
+      }
+      
+      if (openIdsToMigrate.length === 0) {
+        sendLog('success', '所有用户已迁移完成，无需重复迁移');
+        return { 
+          success: true, 
+          total: oldOpenIds.length,
+          converted: 0,
+          skipped: skippedCount,
+          message: '所有用户已迁移'
+        };
+      }
+      
+      sendLog('info', `待迁移用户数: ${openIdsToMigrate.length}`);
+    }
+
     // 确保新账号token有效
     if (!currentAccessToken) {
       currentAccessToken = await getAccessToken(wechatConfig.newAppId, newSecret);
@@ -166,7 +264,7 @@ ipcMain.handle('start-migration', async (_event) => {
     const mappings = await convertOpenIds(
       currentAccessToken,
       wechatConfig.oldAppId,
-      oldOpenIds,
+      openIdsToMigrate,
       (current, total) => {
         sendProgress('converting', current, total, '转换openid中');
       }
@@ -184,12 +282,13 @@ ipcMain.handle('start-migration', async (_event) => {
     await storeMappings(mappings);
     
     sendProgress('completed', mappings.length, oldOpenIds.length, '迁移完成');
-    sendLog('success', `迁移完成！成功迁移 ${mappings.length}/${oldOpenIds.length} 个用户`);
+    sendLog('success', `迁移完成！成功迁移 ${mappings.length} 个用户${skippedCount > 0 ? `，跳过 ${skippedCount} 个已迁移用户` : ''}`);
 
     return { 
       success: true, 
       total: oldOpenIds.length,
-      converted: mappings.length
+      converted: mappings.length,
+      skipped: skippedCount
     };
   } catch (error: any) {
     logger.error('迁移失败:', error);
